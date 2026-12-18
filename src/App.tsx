@@ -6,9 +6,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AgentInspector } from './components/AgentInspector';
 import { ObserverDock } from './components/ObserverDock';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
+import {
+  loadWorldFromLocalStorage,
+  saveWorldToLocalStorage,
+} from './engine/persistence';
 import { RealitySimulation } from './engine/simulation';
 import { WorldState } from './engine/types';
-import { CameraPreset, SelectionTarget, WorldRenderer } from './renderer/WorldRenderer';
+import {
+  CameraPreset,
+  QualityConfig,
+  SelectionTarget,
+  WorldRenderer,
+} from './renderer/WorldRenderer';
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -23,6 +32,13 @@ export default function App() {
   const [following, setFollowing] = useState(false);
   const [, setHudTick] = useState(0);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [hasSavedSnapshot, setHasSavedSnapshot] = useState<boolean>(() => Boolean(loadWorldFromLocalStorage()));
+  const [persistenceNotice, setPersistenceNotice] = useState<string | null>(null);
+  const [quality, setQuality] = useState<QualityConfig>({
+    preset: 'medium',
+    drawDistance: 95,
+    showCarcasses: true,
+  });
 
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
@@ -33,7 +49,21 @@ export default function App() {
     const mount = canvasMountRef.current;
     if (!mount) return;
 
+    const params = new URLSearchParams(window.location.search);
+    const forceFresh = params.get('fresh') === '1';
+
     const sim = new RealitySimulation(42071);
+    if (!forceFresh) {
+      const saved = loadWorldFromLocalStorage();
+      if (saved) {
+        try {
+          sim.loadSnapshot(saved);
+          setPersistenceNotice(`Restored saved Day ${sim.state.env.day} snapshot.`);
+        } catch {
+          // Ignore outdated v1 snapshots and keep clean v2 world
+        }
+      }
+    }
     simRef.current = sim;
     void sim.initPhysics();
 
@@ -43,6 +73,7 @@ export default function App() {
         setSelected(sel);
         setFollowing(false);
       });
+      worldRenderer.setQuality(quality);
       rendererRef.current = worldRenderer;
     } catch (err) {
       setWebglError(err instanceof Error ? err.message : 'Unable to initialize 3D WebGL context.');
@@ -64,6 +95,7 @@ export default function App() {
     let disposed = false;
     let lastWallMs = performance.now();
     let lastHudMs = 0;
+    let lastAutoSaveMs = performance.now();
 
     function afterDraw(cb: () => void) {
       const gl = worldRenderer.getDomElement().getContext('webgl2') as WebGL2RenderingContext | null;
@@ -99,6 +131,12 @@ export default function App() {
         for (let i = 0; i < subSteps; i++) {
           sim.step(stepDt);
         }
+        if (now - lastAutoSaveMs >= 10000) {
+          lastAutoSaveMs = now;
+          if (saveWorldToLocalStorage(sim.exportSnapshot())) {
+            setHasSavedSnapshot(true);
+          }
+        }
       }
 
       worldRenderer.syncAndRender(sim.state, wallDt);
@@ -124,11 +162,25 @@ export default function App() {
       frameId = requestAnimationFrame(tick);
     }
 
+    const persistNow = () => {
+      if (simRef.current) {
+        saveWorldToLocalStorage(simRef.current.exportSnapshot());
+      }
+    };
+    window.addEventListener('beforeunload', persistNow);
+    window.addEventListener('pagehide', persistNow);
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === 'Space') {
         e.preventDefault();
-        setPaused((p) => !p);
+        setPaused((p) => {
+          const next = !p;
+          if (next && simRef.current && saveWorldToLocalStorage(simRef.current.exportSnapshot())) {
+            setHasSavedSnapshot(true);
+          }
+          return next;
+        });
       } else if (e.key === 'h' || e.key === 'H') {
         setHudHidden((h) => !h);
       }
@@ -137,14 +189,27 @@ export default function App() {
 
     return () => {
       disposed = true;
+      persistNow();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
+      window.removeEventListener('beforeunload', persistNow);
+      window.removeEventListener('pagehide', persistNow);
       window.removeEventListener('keydown', onKeyDown);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       worldRenderer.dispose();
       sim.physics.dispose();
     };
+  }, []);
+
+  const handleTogglePause = useCallback(() => {
+    setPaused((prev) => {
+      const next = !prev;
+      if (next && simRef.current && saveWorldToLocalStorage(simRef.current.exportSnapshot())) {
+        setHasSavedSnapshot(true);
+      }
+      return next;
+    });
   }, []);
 
   const handleSelectEntity = useCallback((sel: SelectionTarget) => {
@@ -187,18 +252,92 @@ export default function App() {
     rendererRef.current?.setFollow(null);
     sim.reset(seed);
     void sim.initPhysics();
+    if (saveWorldToLocalStorage(sim.exportSnapshot())) {
+      setHasSavedSnapshot(true);
+    }
+    setPersistenceNotice(`Loaded fresh Seed #${seed}.`);
     setHudTick((t) => t + 1);
+  }, []);
+
+  const handleSaveSnapshot = useCallback(() => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const ok = saveWorldToLocalStorage(sim.exportSnapshot());
+    setHasSavedSnapshot(ok);
+    setPersistenceNotice(ok ? `Saved Day ${sim.state.env.day} snapshot locally.` : 'Local storage quota full.');
+  }, []);
+
+  const handleRestoreSaved = useCallback(() => {
+    const sim = simRef.current;
+    const saved = loadWorldFromLocalStorage();
+    if (!sim || !saved) return;
+    try {
+      sim.loadSnapshot(saved);
+      void sim.initPhysics();
+      setSelected(null);
+      setFollowing(false);
+      rendererRef.current?.setSelected(null);
+      rendererRef.current?.setFollow(null);
+      setPersistenceNotice(`Restored Day ${sim.state.env.day} snapshot.`);
+      setHudTick((t) => t + 1);
+    } catch {
+      setPersistenceNotice('Saved snapshot invalid or incompatible.');
+    }
+  }, []);
+
+  const handleExportJson = useCallback(() => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const json = sim.exportSnapshot();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `reality-engine-seed-${sim.state.env.seed}-day-${sim.state.env.day}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setPersistenceNotice(`Exported Day ${sim.state.env.day} JSON.`);
+  }, []);
+
+  const handleImportJson = useCallback((json: string) => {
+    const sim = simRef.current;
+    if (!sim) return;
+    try {
+      sim.loadSnapshot(json);
+      void sim.initPhysics();
+      if (saveWorldToLocalStorage(json)) {
+        setHasSavedSnapshot(true);
+      }
+      setSelected(null);
+      setFollowing(false);
+      rendererRef.current?.setSelected(null);
+      rendererRef.current?.setFollow(null);
+      setPersistenceNotice(`Imported Day ${sim.state.env.day} (Seed #${sim.state.env.seed}).`);
+      setHudTick((t) => t + 1);
+    } catch {
+      setPersistenceNotice('Import failed: invalid v2 snapshot JSON.');
+    }
+  }, []);
+
+  const handleChangeQuality = useCallback((next: QualityConfig) => {
+    setQuality(next);
+    rendererRef.current?.setQuality(next);
   }, []);
 
   const world: WorldState | null = simRef.current?.state ?? null;
   const humansAlive = world ? world.humans.filter((h) => h.alive).length : 0;
+  const birthsCount = world ? world.genealogy.filter((g) => g.generation > 1).length : 0;
+  const deathsCount = world ? world.mortalityLedger.length : 0;
 
   return (
     <main
       className="relative h-screen w-screen overflow-hidden bg-[#0b0e17] select-none"
       data-paused={paused ? 'true' : 'false'}
       data-day={world?.env.day ?? 1}
+      data-year={world?.env.year ?? 1}
       data-humans-alive={humansAlive}
+      data-births={birthsCount}
+      data-deaths={deathsCount}
       data-seed={world?.env.seed ?? 42071}
     >
       {/* Dedicated WebGL Mount Container */}
@@ -224,7 +363,7 @@ export default function App() {
             paused={paused}
             speed={speed}
             hudHidden={hudHidden}
-            onTogglePause={() => setPaused((p) => !p)}
+            onTogglePause={handleTogglePause}
             onSetSpeed={(s) => setSpeed(s)}
             onToggleHud={() => setHudHidden((h) => !h)}
           />
@@ -245,6 +384,9 @@ export default function App() {
               world={world}
               collapsed={dockCollapsed}
               hasInspector={selected !== null}
+              hasSavedSnapshot={hasSavedSnapshot}
+              persistenceNotice={persistenceNotice}
+              quality={quality}
               onToggleCollapse={() => {
                 setDockCollapsed((c) => {
                   const next = !c;
@@ -261,6 +403,11 @@ export default function App() {
               onSelectEntity={handleSelectEntity}
               onCameraPreset={handleCameraPreset}
               onResetSeed={handleResetSeed}
+              onSaveSnapshot={handleSaveSnapshot}
+              onRestoreSaved={handleRestoreSaved}
+              onExportJson={handleExportJson}
+              onImportJson={handleImportJson}
+              onChangeQuality={handleChangeQuality}
             />
           )}
         </>

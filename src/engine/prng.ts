@@ -20,6 +20,14 @@ export class SeededRNG {
     return Math.floor(this.range(min, maxInclusive + 1));
   }
 
+  getState(): number {
+    return this.state >>> 0;
+  }
+
+  setState(state: number): void {
+    this.state = state >>> 0 || 1;
+  }
+
   pick<T>(items: readonly T[]): T {
     return items[Math.floor(this.next() * items.length)];
   }

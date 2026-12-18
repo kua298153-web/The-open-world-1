@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { AnimalAgent, HumanAgent, WorldState } from '../engine/types';
+import { HYDRO_CELL_SIZE, HYDRO_HALF_EXTENT, HYDRO_RES } from '../engine/hydrology';
+import { AnimalAgent, CarcassStage, HumanAgent, WorldState } from '../engine/types';
 import { sampleGroundHeight, WATER_LEVEL_Y, WORLD_RADIUS } from '../engine/world';
 import {
   AnimalRig,
   buildAnimalRig,
+  buildBoulderMesh,
+  buildCarcassMesh,
   buildCaveOutcrop,
   buildFireRig,
   buildFloraRig,
@@ -20,6 +23,13 @@ import {
 import { createProceduralTextures, ProceduralTextures } from './textures';
 
 export type CameraPreset = 'overview' | 'clearing' | 'river' | 'ridge';
+export type QualityPreset = 'low' | 'medium' | 'high';
+
+export interface QualityConfig {
+  preset: QualityPreset;
+  drawDistance: number;
+  showCarcasses: boolean;
+}
 
 export interface SelectionTarget {
   type: 'human' | 'animal';
@@ -60,15 +70,26 @@ export class WorldRenderer {
   private textures: ProceduralTextures;
   private mats: SharedMaterials;
   private terrainMesh: THREE.Mesh | null = null;
+  private terrainMat: THREE.MeshStandardMaterial | null = null;
   private waterMesh: THREE.Mesh | null = null;
+  private waterMat: THREE.MeshPhysicalMaterial | null = null;
   private caveGroup: THREE.Group | null = null;
+  private boulderGroup: THREE.Group | null = null;
+  private puddlePool: THREE.Mesh[] = [];
   private rainPoints: THREE.Points | null = null;
 
   private floraRigs = new Map<string, FloraRig>();
   private humanRigs = new Map<string, HumanRig>();
   private animalRigs = new Map<string, AnimalRig>();
   private itemMeshes = new Map<string, { kind: string; mesh: THREE.Group }>();
+  private carcassMeshes = new Map<string, { stage: CarcassStage; mesh: THREE.Group }>();
   private fireRigs = new Map<string, FireRig>();
+
+  private quality: QualityConfig = {
+    preset: 'medium',
+    drawDistance: 95,
+    showCarcasses: true,
+  };
 
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
@@ -161,10 +182,25 @@ export class WorldRenderer {
     this.raycaster.layers.set(1);
 
     this.buildRainSystem();
+    this.buildPuddlePool();
     this.bindPointerEvents();
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
+  }
+
+  public setQuality(next: QualityConfig): void {
+    this.quality = { ...next };
+    if (this.disposed) return;
+    if (!this.isSoftwareGl) {
+      const ratio =
+        next.preset === 'low' ? 1 : next.preset === 'medium' ? Math.min(window.devicePixelRatio, 1.5) : Math.min(window.devicePixelRatio, 2);
+      this.renderer.setPixelRatio(ratio);
+      this.renderer.shadowMap.enabled = next.preset !== 'low';
+      this.sunLight.castShadow = next.preset !== 'low';
+    }
+    this.camera.far = Math.max(150, next.drawDistance + 120);
+    this.camera.updateProjectionMatrix();
   }
 
   private handleResize(): void {
@@ -211,7 +247,8 @@ export class WorldRenderer {
     }
   };
 
-  private buildTerrainAndWater(seed: number): void {
+  private buildTerrainAndWater(state: WorldState): void {
+    const seed = state.env.seed;
     if (this.terrainMesh) {
       this.scene.remove(this.terrainMesh);
       this.terrainMesh.geometry.dispose();
@@ -222,6 +259,9 @@ export class WorldRenderer {
     }
     if (this.caveGroup) {
       this.scene.remove(this.caveGroup);
+    }
+    if (this.boulderGroup) {
+      this.scene.remove(this.boulderGroup);
     }
 
     const size = WORLD_RADIUS * 3.1;
@@ -263,21 +303,21 @@ export class WorldRenderer {
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geo.computeVertexNormals();
 
-    const terrainMat = new THREE.MeshStandardMaterial({
+    this.terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.92,
       metalness: 0.02,
       bumpMap: this.textures.terrainBump,
       bumpScale: 0.09,
     });
-    this.terrainMesh = new THREE.Mesh(geo, terrainMat);
+    this.terrainMesh = new THREE.Mesh(geo, this.terrainMat);
     this.terrainMesh.receiveShadow = true;
     this.scene.add(this.terrainMesh);
 
-    // Translucent river/pond water surface
+    // Translucent river/pond water surface synced to env.waterLevelY
     const waterGeo = new THREE.PlaneGeometry(size, size, 1, 1);
     waterGeo.rotateX(-Math.PI / 2);
-    const waterMat = new THREE.MeshPhysicalMaterial({
+    this.waterMat = new THREE.MeshPhysicalMaterial({
       color: 0x266d7c,
       roughness: 0.12,
       metalness: 0.08,
@@ -286,8 +326,8 @@ export class WorldRenderer {
       clearcoat: 0.8,
       clearcoatRoughness: 0.15,
     });
-    this.waterMesh = new THREE.Mesh(waterGeo, waterMat);
-    this.waterMesh.position.y = WATER_LEVEL_Y;
+    this.waterMesh = new THREE.Mesh(waterGeo, this.waterMat);
+    this.waterMesh.position.y = state.env.waterLevelY;
     this.waterMesh.receiveShadow = true;
     this.scene.add(this.waterMesh);
 
@@ -297,6 +337,37 @@ export class WorldRenderer {
     this.caveGroup.position.set(-18, cy - 0.6, -32);
     this.caveGroup.rotation.y = 0.45;
     this.scene.add(this.caveGroup);
+
+    // Static rock boulders matching authoritative obstacles 1:1
+    this.boulderGroup = new THREE.Group();
+    for (const obs of state.obstacles) {
+      if (obs.kind !== 'rock_boulder') continue;
+      const b = buildBoulderMesh(obs.radius, obs.height, this.mats);
+      b.position.x = obs.position.x;
+      b.position.z = obs.position.z;
+      b.position.y = obs.position.y + obs.radius * 0.4;
+      this.boulderGroup.add(b);
+    }
+    this.scene.add(this.boulderGroup);
+  }
+
+  private buildPuddlePool(): void {
+    const geo = new THREE.CircleGeometry(1.45, 12);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x3b6e7d,
+      roughness: 0.08,
+      metalness: 0.18,
+      transparent: true,
+      opacity: 0.56,
+      depthWrite: false,
+    });
+    for (let i = 0; i < 36; i++) {
+      const m = new THREE.Mesh(geo, mat);
+      m.visible = false;
+      this.scene.add(m);
+      this.puddlePool.push(m);
+    }
   }
 
   private buildRainSystem(): void {
@@ -361,6 +432,8 @@ export class WorldRenderer {
     this.animalRigs.clear();
     for (const r of this.itemMeshes.values()) this.scene.remove(r.mesh);
     this.itemMeshes.clear();
+    for (const r of this.carcassMeshes.values()) this.scene.remove(r.mesh);
+    this.carcassMeshes.clear();
     for (const r of this.fireRigs.values()) this.scene.remove(r.root);
     this.fireRigs.clear();
   }
@@ -368,18 +441,18 @@ export class WorldRenderer {
   public syncAndRender(state: WorldState, frameDt: number): void {
     if (this.disposed) return;
 
-    // Rebuild static terrain & flora if seed changed
+    // Rebuild static terrain, boulders & flora if seed changed
     if (this.currentSeed !== state.env.seed) {
       this.currentSeed = state.env.seed;
       this.clearDynamicMeshes();
-      this.buildTerrainAndWater(state.env.seed);
+      this.buildTerrainAndWater(state);
       if (!this.isSoftwareGl) {
         this.renderer.compile(this.scene, this.camera);
       }
     }
 
-    // 1. Update Sky, Sun, and Fog from EnvironmentState
-    const { env } = state;
+    // 1. Update Sky, Sun, Fog, River Level & Rain Wetness from EnvironmentState
+    const { env, hydrology } = state;
     const sunAngle = (env.timeOfDay - 0.25) * Math.PI * 2;
     this.sunLight.position.set(Math.cos(sunAngle) * 52, Math.max(8, Math.sin(sunAngle) * 56), 24);
     const sunStrength = Math.max(0.18, env.solarIntensity * (1 - env.rainIntensity * 0.55));
@@ -402,12 +475,49 @@ export class WorldRenderer {
       this.scene.fog.density = 0.011 + env.rainIntensity * 0.008;
     }
 
+    if (this.terrainMat) {
+      this.terrainMat.roughness = 0.92 - env.rainIntensity * 0.36;
+    }
+    if (this.waterMesh && this.waterMat) {
+      this.waterMesh.position.y = env.waterLevelY;
+      if (env.waterFrozen) {
+        this.waterMat.color.setHex(0xa8d5e5);
+        this.waterMat.roughness = 0.48;
+        this.waterMat.opacity = 0.9;
+      } else {
+        this.waterMat.color.setHex(0x266d7c);
+        this.waterMat.roughness = 0.12;
+        this.waterMat.opacity = 0.78;
+      }
+    }
+
+    // Transient rain puddles synced to hydrology.surfaceWater grid
+    let puddleIdx = 0;
+    for (let i = 0; i < hydrology.surfaceWater.length && puddleIdx < this.puddlePool.length; i += 2) {
+      const mm = hydrology.surfaceWater[i];
+      if (mm < 1.2 || hydrology.groundHeights[i] <= env.waterLevelY + 0.18) continue;
+      const iz = Math.floor(i / HYDRO_RES);
+      const ix = i % HYDRO_RES;
+      const px = -HYDRO_HALF_EXTENT + (ix + 0.5) * HYDRO_CELL_SIZE;
+      const pz = -HYDRO_HALF_EXTENT + (iz + 0.5) * HYDRO_CELL_SIZE;
+      const pMesh = this.puddlePool[puddleIdx++];
+      pMesh.position.set(px, hydrology.groundHeights[i] + 0.03, pz);
+      const radScale = Math.min(1.8, 0.5 + mm * 0.15);
+      pMesh.scale.setScalar(radScale);
+      pMesh.visible = true;
+    }
+    for (let k = puddleIdx; k < this.puddlePool.length; k++) {
+      this.puddlePool[k].visible = false;
+    }
+
     // Rain particle update
     if (this.rainPoints) {
       this.rainPoints.visible = env.rainIntensity > 0.15;
       if (this.rainPoints.visible) {
+        const activeDrops = this.quality.preset === 'low' ? 240 : this.quality.preset === 'medium' ? 450 : 650;
+        this.rainPoints.geometry.setDrawRange(0, activeDrops);
         const pos = this.rainPoints.geometry.attributes.position as THREE.BufferAttribute;
-        for (let i = 0; i < pos.count; i++) {
+        for (let i = 0; i < activeDrops; i++) {
           let y = pos.getY(i) - frameDt * (16 + env.rainIntensity * 12);
           if (y < 0) y = 24;
           pos.setY(i, y);
@@ -416,8 +526,15 @@ export class WorldRenderer {
       }
     }
 
-    // 2. Sync Flora
+    const camX = this.camera.position.x;
+    const camZ = this.camera.position.z;
+    const drawDist2 = this.quality.drawDistance * this.quality.drawDistance;
+
+    // 2. Sync Flora (distance culling + dead tree removal)
+    const activeFloraIds = new Set<string>();
     for (const f of state.flora) {
+      if (f.dead) continue;
+      activeFloraIds.add(f.id);
       let rig = this.floraRigs.get(f.id);
       if (!rig) {
         rig = buildFloraRig(f.kind, f.scale, this.mats);
@@ -425,14 +542,24 @@ export class WorldRenderer {
         this.scene.add(rig.root);
         this.floraRigs.set(f.id, rig);
       }
-      const s = f.scale * (0.65 + f.biomass * 0.35);
-      rig.root.scale.setScalar(s);
-      for (let i = 0; i < rig.fruitMeshes.length; i++) {
-        rig.fruitMeshes[i].visible = i < f.fruitCount;
+      const d2 = (f.position.x - camX) ** 2 + (f.position.z - camZ) ** 2;
+      rig.root.visible = d2 <= drawDist2;
+      if (rig.root.visible) {
+        const s = f.scale * (0.65 + f.biomass * 0.35);
+        rig.root.scale.setScalar(s);
+        for (let i = 0; i < rig.fruitMeshes.length; i++) {
+          rig.fruitMeshes[i].visible = i < f.fruitCount;
+        }
+      }
+    }
+    for (const [id, rig] of this.floraRigs) {
+      if (!activeFloraIds.has(id)) {
+        this.scene.remove(rig.root);
+        this.floraRigs.delete(id);
       }
     }
 
-    // 3. Sync Items
+    // 3. Sync Items (with draw-distance culling)
     const activeItemIds = new Set<string>();
     for (const it of state.items) {
       if (it.carriedById) continue;
@@ -445,12 +572,37 @@ export class WorldRenderer {
         entry = { kind: it.kind, mesh };
         this.itemMeshes.set(it.id, entry);
       }
+      const d2 = (it.position.x - camX) ** 2 + (it.position.z - camZ) ** 2;
+      entry.mesh.visible = d2 <= drawDist2 * 0.72;
       entry.mesh.position.set(it.position.x, it.position.y, it.position.z);
     }
     for (const [id, entry] of this.itemMeshes) {
       if (!activeItemIds.has(id)) {
         this.scene.remove(entry.mesh);
         this.itemMeshes.delete(id);
+      }
+    }
+
+    // 3b. Sync Carcasses (configurable visibility & non-graphic stage forms)
+    const activeCarcassIds = new Set<string>();
+    if (this.quality.showCarcasses) {
+      for (const c of state.carcasses) {
+        activeCarcassIds.add(c.id);
+        let entry = this.carcassMeshes.get(c.id);
+        if (!entry || entry.stage !== c.stage) {
+          if (entry) this.scene.remove(entry.mesh);
+          const mesh = buildCarcassMesh(c.species, c.stage, this.mats);
+          this.scene.add(mesh);
+          entry = { stage: c.stage, mesh };
+          this.carcassMeshes.set(c.id, entry);
+        }
+        entry.mesh.position.set(c.position.x, c.position.y, c.position.z);
+      }
+    }
+    for (const [id, entry] of this.carcassMeshes) {
+      if (!activeCarcassIds.has(id)) {
+        this.scene.remove(entry.mesh);
+        this.carcassMeshes.delete(id);
       }
     }
 
@@ -480,7 +632,7 @@ export class WorldRenderer {
       }
     }
 
-    // 5. Sync Humans
+    // 5. Sync Humans (scaled dynamically by life stage bodyScale!)
     const activeHumanIds = new Set<string>();
     for (const h of state.humans) {
       if (!h.alive) continue;
@@ -501,7 +653,7 @@ export class WorldRenderer {
       }
     }
 
-    // 6. Sync Animals
+    // 6. Sync Animals (scaled dynamically by juvenile/adult bodyScale!)
     const activeAnimalIds = new Set<string>();
     for (const a of state.animals) {
       if (!a.alive) continue;
@@ -549,19 +701,29 @@ export class WorldRenderer {
 
   private animateHumanRig(rig: HumanRig, h: HumanAgent, state: WorldState): void {
     rig.root.position.set(h.position.x, h.position.y, h.position.z);
+    rig.root.scale.setScalar(h.bodyScale);
     rig.bodyPivot.rotation.y = h.heading;
 
     const speed = Math.hypot(h.velocity.x, h.velocity.z);
     const swing = speed > 0.1 ? Math.sin(h.gaitPhase) * 0.52 : 0;
 
-    if (h.currentAction === 'resting') {
+    if (h.currentAction === 'sleeping') {
+      rig.bodyPivot.position.y = -0.52;
+      rig.bodyPivot.rotation.x = -0.45;
+      rig.leftLeg.rotation.x = -0.5;
+      rig.rightLeg.rotation.x = -0.5;
+      rig.leftArm.rotation.x = -0.2;
+      rig.rightArm.rotation.x = -0.2;
+    } else if (h.currentAction === 'resting' || h.currentAction === 'hiding' || h.currentAction === 'freezing') {
       rig.bodyPivot.position.y = -0.35;
+      rig.bodyPivot.rotation.x = 0.15;
       rig.leftLeg.rotation.x = -0.8;
       rig.rightLeg.rotation.x = -0.8;
       rig.leftArm.rotation.x = -0.4;
       rig.rightArm.rotation.x = -0.4;
-    } else if (h.currentAction === 'striking_stones' || h.currentAction === 'rubbing_sticks') {
+    } else if (h.currentAction === 'striking_stones' || h.currentAction === 'rubbing_sticks' || h.currentAction === 'butchering') {
       rig.bodyPivot.position.y = -0.18;
+      rig.bodyPivot.rotation.x = 0.2;
       const strikeOsc = Math.sin(state.env.simSeconds * 9) * 0.65;
       rig.rightArm.rotation.x = -1.05 + strikeOsc;
       rig.leftArm.rotation.x = -0.85;
@@ -569,6 +731,7 @@ export class WorldRenderer {
       rig.rightLeg.rotation.x = -0.15;
     } else {
       rig.bodyPivot.position.y = 0;
+      rig.bodyPivot.rotation.x = h.lifeStage === 'elderly' ? 0.16 : 0;
       rig.leftLeg.rotation.x = swing;
       rig.rightLeg.rotation.x = -swing;
       rig.leftArm.rotation.x = -swing * 0.75;
@@ -588,6 +751,7 @@ export class WorldRenderer {
 
   private animateAnimalRig(rig: AnimalRig, a: AnimalAgent, simSec: number): void {
     rig.root.position.set(a.position.x, a.position.y, a.position.z);
+    rig.root.scale.setScalar(a.bodyScale);
     rig.bodyGroup.rotation.y = a.heading;
     const speed = Math.hypot(a.velocity.x, a.velocity.z);
     const phase = simSec * (4 + speed * 2.5);

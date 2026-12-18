@@ -1,136 +1,42 @@
-import { fbm2D, SeededRNG } from './prng';
+import { sampleHydrologyAt, stepWeatherAndHydrology, worldToHydroIndex } from './hydrology';
+import { SeededRNG } from './prng';
 import {
+  BASE_WATER_LEVEL_Y,
+  computeCaveShelterAt,
+  computeSeason,
+  DAY_DURATION_SECONDS,
+  DAYS_PER_SEASON,
+  findNearestWaterPoint,
+  isWaterAt,
+  sampleGroundHeight,
+  WATER_LEVEL_Y,
+  WORLD_RADIUS,
+} from './terrain';
+import {
+  CarcassStage,
   ChronicleEvent,
   EnvironmentState,
   FloraEntity,
   FloraKind,
   HearthFire,
   MaterialKind,
-  Season,
   Vec3,
-  WeatherType,
   WorldItem,
   WorldState,
 } from './types';
 
-export const WORLD_RADIUS = 72; // 144m across walkable forest valley + outer natural ridge
-export const WATER_LEVEL_Y = -0.35;
-export const DAY_DURATION_SECONDS = 180; // 3 minutes per full day-night cycle at 1x speed
-export const DAYS_PER_SEASON = 4;
-
-/**
- * Deterministic procedural terrain height sampler.
- * Produces:
- * - A gentle central forest clearing & valley floor
- * - A winding river channel flowing into a freshwater pond at (x ~ 16, z ~ 14)
- * - Natural rocky hills and a northern mountain ridge with a cave outcrop at (x ~ -18, z ~ -32)
- * - Outer perimeter mountain/cliff ring so the world never drops into an artificial void
- */
-export function sampleGroundHeight(x: number, z: number, seed: number): number {
-  const n1 = fbm2D(x * 0.025 + 10, z * 0.025 + 10, seed, 4);
-  const n2 = fbm2D(x * 0.08 - 5, z * 0.08 + 7, seed + 17, 3);
-
-  // Base undulating hills
-  let h = (n1 - 0.45) * 7.5 + (n2 - 0.5) * 1.4;
-
-  // Gentle central valley flattening around clearing (-10..10)
-  const centerDist = Math.hypot(x, z);
-  const valleyMask = Math.exp(-(centerDist * centerDist) / (34 * 34));
-  h = h * (1 - valleyMask * 0.55) + 0.65 * valleyMask;
-
-  // Winding river channel carving through the valley toward the pond
-  const riverCenterX = Math.sin(z * 0.065) * 11 + 14;
-  const distToRiver = Math.abs(x - riverCenterX);
-  const riverCarve = Math.exp(-(distToRiver * distToRiver) / (4.8 * 4.8));
-  h -= riverCarve * 1.85;
-
-  // Freshwater pond basin around (15, 14)
-  const pondDist = Math.hypot(x - 15, z - 14);
-  const pondCarve = Math.exp(-(pondDist * pondDist) / (10.5 * 10.5));
-  h -= pondCarve * 2.1;
-
-  // Northern rocky ridge & cave hill around (-18, -30)
-  const ridgeDist = Math.hypot((x + 18) * 0.85, z + 32);
-  const ridgeLift = Math.exp(-(ridgeDist * ridgeDist) / (18 * 18)) * 7.8;
-  h += ridgeLift;
-
-  // Natural perimeter hills starting beyond radius 56
-  if (centerDist > 54) {
-    const rim = (centerDist - 54) / 22;
-    h += rim * rim * 12.5;
-  }
-
-  return h;
-}
-
-export function isWaterAt(x: number, z: number, seed: number): boolean {
-  return sampleGroundHeight(x, z, seed) < WATER_LEVEL_Y + 0.04;
-}
-
-export function findNearestWaterPoint(from: Vec3, seed: number): Vec3 {
-  // Sample candidate points along the river & pond contour without giving agents a global map
-  let bestPos: Vec3 = { x: 15, y: WATER_LEVEL_Y, z: 14 };
-  let bestDist = Infinity;
-  for (let z = -44; z <= 44; z += 4) {
-    const rx = Math.sin(z * 0.065) * 11 + 14;
-    const gy = sampleGroundHeight(rx, z, seed);
-    if (gy < WATER_LEVEL_Y + 0.05) {
-      const d = Math.hypot(rx - from.x, z - from.z);
-      if (d < bestDist) {
-        bestDist = d;
-        bestPos = { x: rx, y: WATER_LEVEL_Y, z };
-      }
-    }
-  }
-  return bestPos;
-}
-
-export function computeSeason(day: number): Season {
-  const idx = Math.floor(((day - 1) / DAYS_PER_SEASON) % 4);
-  if (idx === 0) return 'Spring';
-  if (idx === 1) return 'Summer';
-  if (idx === 2) return 'Autumn';
-  return 'Winter';
-}
-
-export function updateEnvironment(env: EnvironmentState, dt: number, rng: SeededRNG): void {
-  env.simSeconds += dt;
-  const totalDays = env.simSeconds / DAY_DURATION_SECONDS + 0.35;
-  env.day = Math.floor(totalDays) + 1;
-  env.timeOfDay = totalDays - Math.floor(totalDays);
-  env.season = computeSeason(env.day);
-
-  // Solar elevation: peak at noon (0.5), zero at night
-  const sunAngle = (env.timeOfDay - 0.25) * Math.PI * 2;
-  const rawSun = Math.sin(sunAngle);
-  env.solarIntensity = Math.max(0, rawSun);
-
-  // Weather Markov transition
-  if (rng.next() < dt * 0.028) {
-    const roll = rng.next();
-    const seasonRainBias = env.season === 'Spring' || env.season === 'Autumn' ? 0.14 : env.season === 'Winter' ? 0.08 : 0.0;
-    if (roll < 0.48 - seasonRainBias) env.weather = 'Clear';
-    else if (roll < 0.74) env.weather = 'Overcast';
-    else if (roll < 0.92) env.weather = 'Rain';
-    else env.weather = 'Storm';
-  }
-
-  const targetRain =
-    env.weather === 'Storm' ? 0.92 : env.weather === 'Rain' ? 0.55 : env.weather === 'Overcast' ? 0.05 : 0;
-  env.rainIntensity += (targetRain - env.rainIntensity) * Math.min(1, dt * 0.35);
-
-  const targetWind =
-    env.weather === 'Storm' ? 9.5 : env.weather === 'Rain' ? 4.8 : env.weather === 'Overcast' ? 2.6 : 1.4;
-  env.windSpeedMs += (targetWind - env.windSpeedMs) * Math.min(1, dt * 0.3);
-  env.windAngleRad += (rng.next() - 0.5) * 0.15 * dt;
-
-  // Ambient temperature from season + diurnal solar wave + rain cooling
-  const seasonBaseTemp =
-    env.season === 'Summer' ? 24 : env.season === 'Spring' ? 16 : env.season === 'Autumn' ? 12 : 3;
-  const diurnalSwing = Math.sin((env.timeOfDay - 0.3) * Math.PI * 2) * 7.5;
-  const rainCooling = env.rainIntensity * 4.5 + env.windSpeedMs * 0.25;
-  env.ambientTempC = Number((seasonBaseTemp + diurnalSwing - rainCooling).toFixed(1));
-}
+export {
+  BASE_WATER_LEVEL_Y,
+  computeCaveShelterAt,
+  computeSeason,
+  DAY_DURATION_SECONDS,
+  DAYS_PER_SEASON,
+  findNearestWaterPoint,
+  isWaterAt,
+  sampleGroundHeight,
+  WATER_LEVEL_Y,
+  WORLD_RADIUS,
+};
 
 export function generateInitialFloraAndItems(seed: number): {
   flora: FloraEntity[];
@@ -157,7 +63,7 @@ export function generateInitialFloraAndItems(seed: number): {
     return null;
   };
 
-  // 1. Forest trees (oak & pine groves, keeping central clearing lightly open)
+  // 1. Forest trees
   for (let i = 0; i < 68; i++) {
     const pos = placeOnLand(9, 54);
     if (!pos) continue;
@@ -169,33 +75,43 @@ export function generateInitialFloraAndItems(seed: number): {
       position: pos,
       scale: rng.range(0.82, 1.32),
       biomass: 1,
+      moisture: 0.72,
       fruitCount: 0,
       maxFruit: 0,
-      growthRate: 0.015,
+      growthRate: 0.012,
       regrowTimer: 0,
+      ageSeconds: rng.range(600, 4200),
+      seedTimer: rng.range(0, 140),
+      dead: false,
+      decayTimer: 0,
     });
   }
 
-  // 2. Berry bushes (edible fruit resource)
-  for (let i = 0; i < 26; i++) {
+  // 2. Berry bushes (edible fruit)
+  for (let i = 0; i < 34; i++) {
     const pos = placeOnLand(4, 44);
     if (!pos) continue;
-    const maxFruit = rng.int(3, 6);
+    const maxFruit = rng.int(5, 7);
     flora.push({
       id: `flora_${floraIdx++}`,
       kind: 'berry_bush',
       position: pos,
       scale: rng.range(0.85, 1.2),
       biomass: 1,
+      moisture: 0.7,
       fruitCount: maxFruit,
       maxFruit,
       growthRate: 0.035,
       regrowTimer: 0,
+      ageSeconds: rng.range(100, 1200),
+      seedTimer: rng.range(0, 120),
+      dead: false,
+      decayTimer: 0,
     });
   }
 
-  // 3. Nightshade / toxic mushroom patches (must be learned by experience!)
-  for (let i = 0; i < 14; i++) {
+  // 3. Nightshade / toxic mushroom patches
+  for (let i = 0; i < 12; i++) {
     const pos = placeOnLand(6, 42);
     if (!pos) continue;
     flora.push({
@@ -204,16 +120,21 @@ export function generateInitialFloraAndItems(seed: number): {
       position: pos,
       scale: rng.range(0.8, 1.15),
       biomass: 1,
+      moisture: 0.68,
       fruitCount: rng.int(2, 4),
       maxFruit: 4,
-      growthRate: 0.025,
+      growthRate: 0.022,
       regrowTimer: 0,
+      ageSeconds: rng.range(40, 500),
+      seedTimer: rng.range(0, 120),
+      dead: false,
+      decayTimer: 0,
     });
   }
 
-  // 4. Edible root clumps & tall dry grass patches
-  for (let i = 0; i < 22; i++) {
-    const pos = placeOnLand(5, 42);
+  // 4. Edible root clumps & tall grass patches
+  for (let i = 0; i < 40; i++) {
+    const pos = placeOnLand(4, 44);
     if (!pos) continue;
     flora.push({
       id: `flora_${floraIdx++}`,
@@ -221,14 +142,19 @@ export function generateInitialFloraAndItems(seed: number): {
       position: pos,
       scale: rng.range(0.85, 1.25),
       biomass: 1,
-      fruitCount: i % 2 === 0 ? 2 : 0,
-      maxFruit: 2,
-      growthRate: 0.03,
+      moisture: 0.65,
+      fruitCount: i % 2 === 0 ? 4 : 0,
+      maxFruit: i % 2 === 0 ? 4 : 0,
+      growthRate: 0.032,
       regrowTimer: 0,
+      ageSeconds: rng.range(40, 600),
+      seedTimer: rng.range(0, 100),
+      dead: false,
+      decayTimer: 0,
     });
   }
 
-  // 5. Natural raw stones, flint nodules, sticks, tinder, and fallen logs
+  // 5. Raw stones, sticks, tinder, fallen logs, fallen berries & fungi
   const spawnItem = (kind: MaterialKind, pos: Vec3) => {
     items.push({
       id: `item_${itemIdx++}`,
@@ -236,6 +162,7 @@ export function generateInitialFloraAndItems(seed: number): {
       position: { x: pos.x, y: pos.y + 0.18, z: pos.z },
       velocity: { x: 0, y: 0, z: 0 },
       temperatureC: 16,
+      wetness: 0.05,
       condition: 1,
       carriedById: null,
       ageSeconds: 0,
@@ -266,7 +193,6 @@ export function generateInitialFloraAndItems(seed: number): {
     const pos = placeOnLand(6, 40);
     if (pos) spawnItem('wood_log', pos);
   }
-  // A few fallen berries & mushrooms on the ground near clearing
   for (let i = 0; i < 8; i++) {
     const pos = placeOnLand(3, 24);
     if (pos) spawnItem('berry_cluster', pos);
@@ -279,63 +205,177 @@ export function generateInitialFloraAndItems(seed: number): {
   return { flora, items };
 }
 
+export function updateEnvironment(env: EnvironmentState, dt: number, rng: SeededRNG): void {
+  // Backwards-compatible minimal helper if called directly without WorldState
+  env.simSeconds += dt;
+  const totalDays = env.simSeconds / DAY_DURATION_SECONDS + 0.35;
+  env.day = Math.floor(totalDays) + 1;
+  env.year = Math.floor((env.day - 1) / 16) + 1;
+  env.timeOfDay = totalDays - Math.floor(totalDays);
+  env.season = computeSeason(env.day);
+  const sunAngle = (env.timeOfDay - 0.25) * Math.PI * 2;
+  env.solarIntensity = Math.max(0, Math.sin(sunAngle));
+  if (rng.next() < dt * 0.015) {
+    env.weather = rng.next() < 0.65 ? 'Clear' : 'Rain';
+  }
+}
+
+function carcassStageFromProgress(p: number): CarcassStage {
+  if (p < 0.16) return 'fresh';
+  if (p < 0.38) return 'cooling';
+  if (p < 0.62) return 'bloated';
+  if (p < 0.85) return 'decayed';
+  return 'bones';
+}
+
 /**
- * Independent ecological growth, fruit ripening, wood/tinder shedding,
- * and physical fire fuel/rain extinction. Runs identically whether humans exist or not.
+ * Causally couples:
+ * - Soil moisture, nutrients, seasons, and light -> Flora growth, fruit ripening, drought wilt, seed dispersal, tree death
+ * - Rain & cave shelter -> Item wetness -> Fuel burning & friction ignition
+ * - Carcass cooling, decomposition, insect scavenging, nutrient return to soil, water contamination, and bone remains
  */
-export function stepFloraAndFires(
+export function stepFloraFiresAndCarcasses(
   state: WorldState,
   dt: number,
   rng: SeededRNG,
   emitEvent: (ev: Omit<ChronicleEvent, 'id'>) => void,
 ): void {
-  const { env, flora, items, fires } = state;
-  const seasonFactor =
-    env.season === 'Spring' ? 1.25 : env.season === 'Summer' ? 1.1 : env.season === 'Autumn' ? 0.65 : 0.2;
-  const moistureFactor = 0.55 + env.rainIntensity * 0.65;
-  const lightFactor = 0.4 + env.solarIntensity * 0.8;
+  const { env, flora, items, fires, carcasses, hydrology } = state;
 
-  for (const f of flora) {
-    if (f.biomass < 1) {
-      f.biomass = Math.min(1, f.biomass + f.growthRate * seasonFactor * moistureFactor * dt);
+  const seasonGrowthMult =
+    env.season === 'Spring' ? 1.3 : env.season === 'Summer' ? 1.05 : env.season === 'Autumn' ? 0.55 : 0.15;
+  const tempFactor = Math.max(0.1, Math.min(1.2, (env.ambientTempC + 2) / 22));
+  const lightFactor = 0.35 + env.solarIntensity * 0.85;
+
+  // 1. Flora physiology, growth, moisture response, fruiting, mortality & seed dispersal
+  for (let i = flora.length - 1; i >= 0; i--) {
+    const f = flora[i];
+    f.ageSeconds += dt;
+    const hydro = sampleHydrologyAt(hydrology, f.position.x, f.position.z);
+
+    if (f.dead) {
+      f.decayTimer += dt;
+      // Dead wood/plant matter returns nutrients to local soil cell
+      const cellIdx = worldToHydroIndex(f.position.x, f.position.z);
+      hydrology.soilNutrients[cellIdx] = Math.min(1, hydrology.soilNutrients[cellIdx] + dt * 0.0012);
+      if (f.decayTimer > DAY_DURATION_SECONDS * 2.0) {
+        flora.splice(i, 1);
+      }
+      continue;
     }
-    if (f.maxFruit > 0 && f.fruitCount < f.maxFruit && f.biomass > 0.65) {
-      f.regrowTimer += dt * seasonFactor * moistureFactor * lightFactor;
-      if (f.regrowTimer >= 22) {
+
+    // Plant tissue moisture equilibrates with soil moisture + rain minus evaporation
+    const targetTissueMoist = Math.min(1, hydro.soilMoisture * 0.85 + env.rainIntensity * 0.25);
+    f.moisture += (targetTissueMoist - f.moisture) * Math.min(1, dt * 0.08);
+
+    const waterFactor = f.moisture < 0.2 ? 0.15 : 0.4 + f.moisture * 0.85;
+    const nutrientFactor = 0.5 + hydro.soilNutrients * 0.7;
+
+    if (f.moisture < 0.16 && env.weather === 'Drought') {
+      // Drought stress wilts soft vegetation first
+      const wiltRate = f.kind === 'oak_tree' || f.kind === 'pine_tree' ? 0.0012 : 0.0045;
+      f.biomass = Math.max(0.05, f.biomass - dt * wiltRate);
+    } else if (f.biomass < 1) {
+      f.biomass = Math.min(1, f.biomass + f.growthRate * seasonGrowthMult * waterFactor * nutrientFactor * tempFactor * dt);
+    }
+
+    // Fruiting / tuber production responds causally to moisture, season & solar energy
+    if (f.maxFruit > 0 && f.fruitCount < f.maxFruit && f.biomass > 0.5 && f.moisture > 0.24) {
+      const tuberSeasonFloor = f.kind === 'root_clump' ? Math.max(0.35, seasonGrowthMult) : seasonGrowthMult;
+      f.regrowTimer += dt * tuberSeasonFloor * waterFactor * lightFactor * nutrientFactor;
+      if (f.regrowTimer >= 16) {
         f.regrowTimer = 0;
         f.fruitCount++;
       }
+    } else if (env.season === 'Winter' && f.kind === 'berry_bush' && f.fruitCount > 1 && rng.next() < dt * 0.008) {
+      f.fruitCount--;
     }
-    // Natural shedding: trees occasionally drop dry sticks, tall grass sheds tinder
-    if (items.length < 180 && rng.next() < dt * 0.0025 * (env.windSpeedMs * 0.35 + 0.5)) {
+
+    // Natural tree/shrub senescence or severe stress mortality
+    const maxFloraAge = f.kind === 'oak_tree' || f.kind === 'pine_tree' ? 14000 : 5200;
+    if ((f.ageSeconds > maxFloraAge && rng.next() < dt * 0.0004) || (f.biomass <= 0.06 && f.moisture < 0.14 && rng.next() < dt * 0.003)) {
+      f.dead = true;
+      f.decayTimer = 0;
+      if (f.kind === 'oak_tree' || f.kind === 'pine_tree') {
+        items.push({
+          id: `item_log_${Math.floor(env.simSeconds * 10)}_${items.length}`,
+          kind: 'wood_log',
+          position: { x: f.position.x + 0.5, y: f.position.y + 0.3, z: f.position.z },
+          velocity: { x: 0, y: 0, z: 0 },
+          temperatureC: env.ambientTempC,
+          wetness: env.rainIntensity * 0.5,
+          condition: 1,
+          carriedById: null,
+          ageSeconds: 0,
+        });
+      }
+      continue;
+    }
+
+    // Seed dispersal onto nearby moist fertile ground when healthy and not crowded
+    f.seedTimer += dt * seasonGrowthMult * waterFactor;
+    if (f.seedTimer >= 210 && flora.length < 185 && f.biomass > 0.8) {
+      f.seedTimer = 0;
+      if (f.kind !== 'oak_tree' && f.kind !== 'pine_tree' && rng.next() < 0.55) {
+        const ang = rng.range(0, Math.PI * 2);
+        const d = rng.range(2.2, 6.5);
+        const sx = f.position.x + Math.cos(ang) * d;
+        const sz = f.position.z + Math.sin(ang) * d;
+        const sy = sampleGroundHeight(sx, sz, env.seed);
+        const sHydro = sampleHydrologyAt(hydrology, sx, sz);
+        if (sy > env.waterLevelY + 0.25 && sy < 6.0 && sHydro.soilMoisture > 0.34) {
+          flora.push({
+            id: `flora_seed_${Math.floor(env.simSeconds * 10)}_${flora.length}`,
+            kind: f.kind,
+            position: { x: sx, y: sy, z: sz },
+            scale: rng.range(0.7, 1.0),
+            biomass: 0.28,
+            moisture: sHydro.soilMoisture,
+            fruitCount: 0,
+            maxFruit: f.maxFruit,
+            growthRate: f.growthRate,
+            regrowTimer: 0,
+            ageSeconds: 0,
+            seedTimer: 0,
+            dead: false,
+            decayTimer: 0,
+          });
+        }
+      }
+    }
+
+    // Natural shedding: trees drop branches/sticks, dry tall grass sheds tinder
+    if (items.length < 190 && rng.next() < dt * 0.0022 * (env.windSpeedMs * 0.3 + 0.5)) {
       if (f.kind === 'oak_tree' || f.kind === 'pine_tree') {
         const angle = rng.range(0, Math.PI * 2);
         const x = f.position.x + Math.cos(angle) * 2.1;
         const z = f.position.z + Math.sin(angle) * 2.1;
         const y = sampleGroundHeight(x, z, env.seed);
-        if (y > WATER_LEVEL_Y + 0.1) {
+        if (y > env.waterLevelY + 0.1) {
           items.push({
             id: `item_${Math.floor(env.simSeconds * 100)}_${items.length}_${Math.floor(rng.next() * 999)}`,
             kind: 'dry_stick',
             position: { x, y: y + 0.2, z },
             velocity: { x: 0, y: 0, z: 0 },
             temperatureC: env.ambientTempC,
+            wetness: env.rainIntensity * 0.6,
             condition: 1,
             carriedById: null,
             ageSeconds: 0,
           });
         }
-      } else if (f.kind === 'tall_grass' && env.rainIntensity < 0.2) {
+      } else if (f.kind === 'tall_grass' && env.rainIntensity < 0.2 && f.moisture < 0.65) {
         const x = f.position.x + rng.range(-1, 1);
         const z = f.position.z + rng.range(-1, 1);
         const y = sampleGroundHeight(x, z, env.seed);
-        if (y > WATER_LEVEL_Y + 0.1) {
+        if (y > env.waterLevelY + 0.1) {
           items.push({
             id: `item_${Math.floor(env.simSeconds * 100)}_${items.length}_${Math.floor(rng.next() * 999)}`,
             kind: 'dry_tinder',
             position: { x, y: y + 0.15, z },
             velocity: { x: 0, y: 0, z: 0 },
             temperatureC: env.ambientTempC,
+            wetness: 0.05,
             condition: 1,
             carriedById: null,
             ageSeconds: 0,
@@ -345,33 +385,95 @@ export function stepFloraAndFires(
     }
   }
 
-  // Age items & cool temperatures toward ambient
+  // 2. Items: temperature equilibration, rain/puddle wetting, drying & spoilage
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     it.ageSeconds += dt;
-    it.temperatureC += (env.ambientTempC - it.temperatureC) * Math.min(1, dt * (0.12 + env.rainIntensity * 0.6));
-    // Perishable raw food spoils after 3 days
+    const shelter = computeCaveShelterAt(it.position);
+    const hydro = sampleHydrologyAt(hydrology, it.position.x, it.position.z);
+    const canopyBlock = hydro.canopyCover * 0.45;
+    const wettingRate =
+      (env.rainIntensity * (1 - shelter) * (1 - canopyBlock) * 0.14) +
+      (hydro.surfaceWaterMm > 1.2 && !it.carriedById ? 0.08 : 0);
+    const dryingRate = (0.015 + env.solarIntensity * 0.045 + env.windSpeedMs * 0.008) * (1 - env.rainIntensity);
+    it.wetness = Math.max(0, Math.min(1, it.wetness + (wettingRate - dryingRate) * dt));
+    it.temperatureC += (env.ambientTempC - it.temperatureC) * Math.min(1, dt * (0.1 + env.rainIntensity * 0.5));
+
     if ((it.kind === 'raw_meat' || it.kind === 'berry_cluster') && !it.carriedById && it.ageSeconds > DAY_DURATION_SECONDS * 2.5) {
       items.splice(i, 1);
     }
   }
 
-  // Physical fire combustion & rain quenching
+  // 3. Carcass lifecycle: cooling, decomposition, insect attraction, soil nutrients, bone remains
+  for (let i = carcasses.length - 1; i >= 0; i--) {
+    const c = carcasses[i];
+    c.ageSeconds += dt;
+    c.tempC += (env.ambientTempC - c.tempC) * Math.min(1, dt * 0.035);
+    const warmthBoost = Math.max(0.25, (env.ambientTempC + 5) / 22);
+    const moistureBoost = 0.7 + env.humidity * 0.5;
+    const decompRate = 0.0014 * warmthBoost * moistureBoost;
+    c.decomposition = Math.min(1, c.decomposition + decompRate * dt);
+    c.stage = carcassStageFromProgress(c.decomposition);
+
+    if (c.stage === 'bloated' || c.stage === 'decayed') {
+      c.insectActivity = Math.min(1, c.insectActivity + dt * 0.03 * warmthBoost);
+    } else {
+      c.insectActivity = Math.max(0, c.insectActivity - dt * 0.02);
+    }
+
+    // Consume/rot soft tissue gradually if not eaten
+    if (c.stage === 'decayed' || c.stage === 'bones') {
+      c.remainingMeatKg = Math.max(0, c.remainingMeatKg - dt * 0.04);
+    }
+
+    // Return organic nutrients into local hydrology cell; contaminate adjacent water if rotting
+    const cellIdx = worldToHydroIndex(c.position.x, c.position.z);
+    const nutrientAdd = decompRate * dt * 0.35;
+    hydrology.soilNutrients[cellIdx] = Math.min(1, hydrology.soilNutrients[cellIdx] + nutrientAdd);
+    c.nutrientsReturned += nutrientAdd;
+    if (c.stage === 'bloated' || c.stage === 'decayed') {
+      const groundY = sampleGroundHeight(c.position.x, c.position.z, env.seed);
+      if (groundY < env.waterLevelY + 1.2 || hydrology.surfaceWater[cellIdx] > 0.5) {
+        hydrology.waterContamination[cellIdx] = Math.min(1, hydrology.waterContamination[cellIdx] + dt * 0.008);
+      }
+    }
+
+    if (c.decomposition >= 0.99) {
+      if (c.species !== 'bird' && c.species !== 'rabbit' && items.length < 210) {
+        items.push({
+          id: `item_bone_${Math.floor(env.simSeconds * 10)}_${items.length}`,
+          kind: 'bone_shard',
+          position: { x: c.position.x + rng.range(-0.3, 0.3), y: c.position.y + 0.16, z: c.position.z + rng.range(-0.3, 0.3) },
+          velocity: { x: 0, y: 0, z: 0 },
+          temperatureC: env.ambientTempC,
+          wetness: env.rainIntensity * 0.5,
+          condition: 1,
+          carriedById: null,
+          ageSeconds: 0,
+        });
+      }
+      carcasses.splice(i, 1);
+    }
+  }
+
+  // 4. Fires: fuel combustion, shelter protection, rain quenching, wet fuel penalty
   for (let i = fires.length - 1; i >= 0; i--) {
     const fire = fires[i];
-    const burnRate = 1 + env.rainIntensity * 3.8 + env.windSpeedMs * 0.08;
+    const shelter = computeCaveShelterAt(fire.position);
+    const exposedRain = env.rainIntensity * (1 - shelter);
+    const burnRate = 1 + exposedRain * 3.8 + env.windSpeedMs * (1 - shelter * 0.8) * 0.08;
     fire.fuelSeconds -= dt * burnRate;
     fire.intensity = Math.max(0.08, Math.min(1, fire.fuelSeconds / fire.maxFuelSeconds));
-    fire.temperatureC = 220 + fire.intensity * 480 - env.rainIntensity * 160;
+    fire.temperatureC = 220 + fire.intensity * 480 - exposedRain * 160;
 
-    // Nearby dry sticks/logs can feed the fire if within 1.2m
     for (let j = items.length - 1; j >= 0; j--) {
       const it = items[j];
       if (it.carriedById) continue;
       if (it.kind === 'dry_stick' || it.kind === 'wood_log' || it.kind === 'dry_tinder') {
         const d = Math.hypot(it.position.x - fire.position.x, it.position.z - fire.position.z);
-        if (d < 1.1) {
-          fire.fuelSeconds = Math.min(fire.maxFuelSeconds, fire.fuelSeconds + (it.kind === 'wood_log' ? 95 : 42));
+        if (d < 1.15 && it.wetness < 0.72) {
+          const fuelGain = (it.kind === 'wood_log' ? 95 : 42) * (1 - it.wetness * 0.55);
+          fire.fuelSeconds = Math.min(fire.maxFuelSeconds, fire.fuelSeconds + fuelGain);
           items.splice(j, 1);
         }
       }
@@ -384,15 +486,15 @@ export function stepFloraAndFires(
         day: env.day,
         type: 'ecology',
         subjectId: fire.id,
-        description: env.rainIntensity > 0.35 ? 'Rain quenched an unattended hearth fire.' : 'A hearth fire burned down to cold ash.',
+        description: exposedRain > 0.35 ? 'Rain quenched an exposed hearth fire.' : 'A hearth fire burned down to cold ash.',
         position: fire.position,
       });
     }
   }
 
-  // Rare natural lightning ignition during severe storms on dry pine/grass
-  if (env.weather === 'Storm' && fires.length < 3 && rng.next() < dt * 0.004) {
-    const candidate = flora.find((f) => f.kind === 'pine_tree' || f.kind === 'tall_grass');
+  // Natural lightning ignition during dry-to-storm edge only when dry fuel exists
+  if (env.weather === 'Storm' && fires.length < 3 && rng.next() < dt * 0.0025) {
+    const candidate = flora.find((f) => !f.dead && (f.kind === 'pine_tree' || f.kind === 'tall_grass') && f.moisture < 0.55);
     if (candidate) {
       const fire: HearthFire = {
         id: `fire_${Math.floor(env.simSeconds * 10)}_${fires.length}`,
@@ -410,18 +512,15 @@ export function stepFloraAndFires(
         day: env.day,
         type: 'ecology',
         subjectId: fire.id,
-        description: 'A storm lightning strike ignited dry brush in the forest.',
+        description: 'A storm lightning strike ignited dry brush on a hillside.',
         position: fire.position,
       });
     }
   }
 }
 
-/**
- * Computes radiant warmth contribution from nearby hearth fires using inverse-square falloff.
- */
 export function computeRadiantTempAt(pos: Vec3, env: EnvironmentState, fires: HearthFire[]): number {
-  let temp = env.ambientTempC;
+  let temp = env.ambientTempC + computeCaveShelterAt(pos) * 3.2;
   for (const f of fires) {
     const d2 =
       (pos.x - f.position.x) * (pos.x - f.position.x) +

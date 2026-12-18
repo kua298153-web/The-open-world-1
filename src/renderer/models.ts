@@ -681,3 +681,55 @@ export function buildFireRig(mats: SharedMaterials, allowPointLight: boolean): F
 
   return { root, flame1, flame2, emberCore, light };
 }
+
+export function buildBoulderMesh(radius: number, height: number, mats: SharedMaterials): THREE.Mesh {
+  const geo = new THREE.DodecahedronGeometry(radius, 0);
+  const mesh = new THREE.Mesh(geo, mats.rockGranite);
+  mesh.scale.set(1.0, Math.max(0.65, height / Math.max(0.5, radius * 1.6)), 0.92);
+  mesh.position.y = radius * 0.45;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+export function buildCarcassMesh(
+  species: AnimalSpecies | 'human',
+  stage: 'fresh' | 'cooling' | 'bloated' | 'decayed' | 'bones',
+  mats: SharedMaterials,
+): THREE.Group {
+  const g = new THREE.Group();
+  const baseScale =
+    species === 'deer' || species === 'human' ? 1.0 : species === 'wolf' ? 0.78 : species === 'rabbit' ? 0.42 : 0.25;
+
+  if (stage === 'bones') {
+    for (let i = 0; i < 4; i++) {
+      const rib = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.03, 0.36, 5), mats.boneMat);
+      rib.rotation.z = Math.PI / 2;
+      rib.rotation.y = (i - 1.5) * 0.35;
+      rib.position.set((i - 1.5) * 0.14, 0.04, (i % 2 === 0 ? 1 : -1) * 0.06);
+      g.add(rib);
+    }
+    const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.11, 0), mats.boneMat);
+    skull.position.set(0.32, 0.09, 0);
+    g.add(skull);
+  } else {
+    const color =
+      stage === 'fresh' || stage === 'cooling'
+        ? species === 'wolf'
+          ? 0x4b5058
+          : species === 'deer'
+            ? 0x7c5334
+            : 0x6b5a4a
+        : 0x57534e;
+    const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.92 });
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.46, 4, 8), mat);
+    body.rotation.z = Math.PI / 2;
+    body.scale.set(0.75, 1.0, 1.1);
+    body.position.y = 0.14;
+    g.add(body);
+  }
+
+  g.scale.setScalar(baseScale);
+  return g;
+}
+
