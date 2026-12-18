@@ -1,0 +1,6 @@
+{
+  "name": "Reality Engine: The Unknown World",
+  "description": "An experimental 3D reality simulation where primitive humans without inherited language, tools, or cultural knowledge discover survival and society through physics-grounded experience.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
